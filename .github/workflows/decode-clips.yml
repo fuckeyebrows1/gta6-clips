@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 << 'PY'
-          import base64, os, subprocess, sys
+          import base64, json, os, subprocess, sys
           from datetime import datetime, timezone, timedelta
           from pathlib import Path
 
@@ -38,28 +38,54 @@ jobs:
           def git(*args):
               return subprocess.run(["git", *args], check=True, text=True, capture_output=True)
 
-          def decode_file(src: Path) -> Path:
-              name = src.name
-              if name.endswith(".b64"):
-                  name = name[:-4]
+          def assemble(manifest_path: Path) -> None:
+              info = json.loads(manifest_path.read_text())
+              name = info["name"]
+              parts = int(info["parts"])
+              expected = int(info["expected_bytes"])
+              part_paths = [staging / f"{name}.b64.part{i:02d}" for i in range(1, parts + 1)]
+              missing = [p for p in part_paths if not p.is_file()]
+              if missing:
+                  print(f"incomplete {name}: missing {[p.name for p in missing]}")
+                  return
+              b64 = "".join(p.read_text() for p in part_paths)
+              b64 = "".join(b64.split())
+              raw = base64.b64decode(b64, validate=False)
+              if len(raw) != expected:
+                  raise SystemExit(
+                      f"{name}: decoded {len(raw)} bytes, expected {expected}"
+                  )
               dest = clips / name
-              raw = base64.b64decode(src.read_text(), validate=False)
               dest.write_bytes(raw)
-              print(f"decoded {src} -> {dest} ({len(raw)} bytes)")
-              return dest
+              print(f"decoded {name} -> {dest} ({len(raw)} bytes)")
+              git("add", "--", str(dest))
+              for p in part_paths + [manifest_path]:
+                  git("rm", "-f", "--", str(p))
+              return True
 
+          assembled = False
           if staging.exists():
-              for src in sorted(staging.iterdir()):
-                  if not src.is_file():
+              manifests = sorted(staging.glob("*.b64.manifest"))
+              for manifest in manifests:
+                  if assemble(manifest):
+                      assembled = True
+                      changed = True
+              # Legacy single-file staging: <name>.b64 with no parts
+              for src in sorted(staging.glob("*.b64")):
+                  if src.name.endswith(".manifest"):
                       continue
-                  if src.name in {".gitkeep", ".gitignore"}:
+                  if ".b64.part" in src.name:
                       continue
-                  dest = decode_file(src)
+                  name = src.name[:-4]
+                  raw = base64.b64decode(src.read_text(), validate=False)
+                  dest = clips / name
+                  dest.write_bytes(raw)
+                  print(f"decoded {src} -> {dest} ({len(raw)} bytes)")
                   git("add", "--", str(dest))
                   git("rm", "-f", "--", str(src))
                   changed = True
 
-          def file_time(path: Path) -> datetime | None:
+          def file_time(path: Path):
               stem = path.name.split("_", 1)[0]
               if len(stem) >= 8 and stem[:8].isdigit():
                   try:
@@ -80,6 +106,12 @@ jobs:
           if clips.exists():
               for path in sorted(clips.iterdir()):
                   if not path.is_file() or path.name.startswith("."):
+                      continue
+                  # Keep tiny workflow test artifacts out of the public clip set
+                  if path.name.startswith("_"):
+                      print(f"pruning test artifact {path}")
+                      git("rm", "-f", "--", str(path))
+                      changed = True
                       continue
                   ts = file_time(path)
                   if ts is not None and now - ts > max_age:
