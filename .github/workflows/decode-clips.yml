@@ -1,0 +1,101 @@
+name: Decode staged clips
+
+on:
+  push:
+    paths:
+      - "staging/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  decode-and-prune:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decode staging files, prune clips older than 14 days
+        env:
+          MAX_AGE_DAYS: "14"
+        run: |
+          set -euo pipefail
+          python3 << 'PY'
+          import base64, os, subprocess, sys
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+
+          root = Path(".")
+          staging = root / "staging"
+          clips = root / "clips"
+          clips.mkdir(exist_ok=True)
+          max_age = timedelta(days=int(os.environ["MAX_AGE_DAYS"]))
+          now = datetime.now(timezone.utc)
+          changed = False
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, text=True, capture_output=True)
+
+          def decode_file(src: Path) -> Path:
+              name = src.name
+              if name.endswith(".b64"):
+                  name = name[:-4]
+              dest = clips / name
+              raw = base64.b64decode(src.read_text(), validate=False)
+              dest.write_bytes(raw)
+              print(f"decoded {src} -> {dest} ({len(raw)} bytes)")
+              return dest
+
+          if staging.exists():
+              for src in sorted(staging.iterdir()):
+                  if not src.is_file():
+                      continue
+                  if src.name in {".gitkeep", ".gitignore"}:
+                      continue
+                  dest = decode_file(src)
+                  git("add", "--", str(dest))
+                  git("rm", "-f", "--", str(src))
+                  changed = True
+
+          def file_time(path: Path) -> datetime | None:
+              stem = path.name.split("_", 1)[0]
+              if len(stem) >= 8 and stem[:8].isdigit():
+                  try:
+                      return datetime.strptime(stem[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
+                  except ValueError:
+                      pass
+              try:
+                  out = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", str(path)],
+                      text=True,
+                  ).strip()
+                  if out:
+                      return datetime.fromtimestamp(int(out), tz=timezone.utc)
+              except subprocess.CalledProcessError:
+                  pass
+              return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+
+          if clips.exists():
+              for path in sorted(clips.iterdir()):
+                  if not path.is_file() or path.name.startswith("."):
+                      continue
+                  ts = file_time(path)
+                  if ts is not None and now - ts > max_age:
+                      print(f"pruning {path} (dated {ts.date()})")
+                      git("rm", "-f", "--", str(path))
+                      changed = True
+
+          Path("changed.flag").write_text("1" if changed else "0")
+          PY
+          if [ "$(cat changed.flag)" = "1" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Host decoded clips and prune files older than 14 days"
+            git push
+          else
+            echo "No decode or prune changes."
+          fi
+          rm -f changed.flag
